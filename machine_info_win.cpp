@@ -1,6 +1,9 @@
 #include "machine_info.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -306,6 +309,29 @@ std::string wmi_or_registry(std::wstring const& table,
   return value == exc_value ? registry_value(key, name) : value;
 }
 
+/* True for texts vendors leave in SMBIOS instead of a real serial number */
+bool is_placeholder(std::string value)
+{
+  std::transform(value.begin(), value.end(), value.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  value.erase(0, value.find_first_not_of(" \t"));
+  value.erase(value.find_last_not_of(" \t") + 1);
+
+  // empty, or one repeated character such as 00000000
+  if (value.find_first_not_of(value.empty() ? ' ' : value[0]) == std::string::npos)
+  {
+    return true;
+  }
+  static const char* const placeholders[] = {
+    "invalid", "to be filled by o.e.m.", "to be filled by o.e.m", "o.e.m.",
+    "default string", "system serial number", "base board serial number",
+    "serial number", "not specified", "not applicable", "not available",
+    "n/a", "none", "unknown", "123456789", "0123456789"
+  };
+  return std::find(std::begin(placeholders), std::end(placeholders), value)
+         != std::end(placeholders);
+}
+
 std::string machine_info_uuid()
 {
   return wmi_value(L"Win32_ComputerSystemProduct",
@@ -390,8 +416,16 @@ std::string machine_info_bios_smbbversion()
 
 std::string machine_info_bios_serial()
 {
-  return wmi_value(L"Win32_BIOS",
-                   L"SerialNumber");
+  std::string value = wmi_value(L"Win32_BIOS",
+                                L"SerialNumber");
+  if (!is_placeholder(value))
+  {
+    return value;
+  }
+  // Self-built PCs rarely have a BIOS serial, but the mainboard usually has one
+  value = wmi_value(L"Win32_BaseBoard",
+                    L"SerialNumber");
+  return is_placeholder(value) ? exc_value : value;
 }
 
 std::string machine_info_bios_description()
