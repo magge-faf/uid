@@ -1,25 +1,35 @@
 #!/bin/bash
+#
+# Cross compiles faf-uid.exe on Linux with MXE (https://mxe.cc).
+#
+# Usage: ./build_win32.sh [public key PEM file]
+# Without a key file the example key from CMakeLists.txt is used.
+#
+# MXE needs the packages jsoncpp, cryptopp and icu4c for MXE_TARGET, see
+# .github/workflows/release.yaml for how to install them prebuilt. Set MXE_DIR
+# if your MXE is not in /usr/lib/mxe.
 
 set -e
 
-: ${n=13731707816857396218511477189051880183926672022487649441793167544537}
-
 THIS_SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 
-mxe_version=1be3717e10d2fbd880d3d038f1c062897e184ef3
-wget https://github.com/mxe/mxe/archive/$mxe_version.zip -O mxe.zip
-unzip mxe.zip
-mv mxe-$mxe_version mxe
-cd mxe
-make MXE_PLUGIN_DIRS="plugins/gcc6" MXE_TARGETS=i686-w64-mingw32.static jsoncpp cryptopp
+: ${MXE_DIR=/usr/lib/mxe}
+: ${MXE_TARGET=x86_64-w64-mingw32.static}
 
-mkdir build
-cd build
+cmake_args=()
+if [ -n "$1" ]; then
+  modulus="$(openssl rsa -noout -inform PEM -in "$1" -pubin -modulus)"
+  cmake_args+=("-DUID_PUBKEY_BYTES=$(python3 "$THIS_SCRIPT_DIR/encode_openssl_modulus.py" "$modulus")")
+fi
+
+cd "$THIS_SCRIPT_DIR"
+
 cmake \
-  -DCMAKE_TOOLCHAIN_FILE=$THIS_SCRIPT_DIR/mxe/usr/i686-w64-mingw32.static/share/cmake/mxe-conf.cmake \
-  -DCMAKE_BUILD_TYPE=MinSizeRel \
-  -DUID_PUBKEY_BYTES=`../int_to_bytes.py $n` \
-  ..
-make -j8
-strip -s uid.exe
-cd ..
+  -DCMAKE_TOOLCHAIN_FILE="$MXE_DIR/usr/$MXE_TARGET/share/cmake/mxe-conf.cmake" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCRYPTOPP_LIBRARIES="$MXE_DIR/usr/$MXE_TARGET/lib/libcryptopp.a" \
+  -DCRYPTOPP_INCLUDE_DIRS="$MXE_DIR/usr/$MXE_TARGET/include" \
+  -DUID_SKIP_LEGACY=On \
+  "${cmake_args[@]}" \
+  -B build-win32
+make -j8 -C build-win32
