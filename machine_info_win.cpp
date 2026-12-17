@@ -1,7 +1,7 @@
 #include "machine_info.h"
 
+#include <cstdio>
 #include <string>
-#include <sstream>
 #include <vector>
 
 #include <unicode/unistr.h>
@@ -18,6 +18,7 @@ std::string exc_value("invalid");
 
 IWbemServices *pSvc(NULL);
 IWbemLocator *pLoc(NULL);
+bool com_initialized(false);
 
 bool machine_info_init()
 {
@@ -35,6 +36,8 @@ bool machine_info_init()
                 << std::endl;
       return false;
   }
+  com_initialized = true;
+
   // Step 2: --------------------------------------------------
   // Set general COM security levels --------------------------
 
@@ -55,14 +58,11 @@ bool machine_info_init()
               << std::hex
               << hres
               << std::endl;
-    CoUninitialize();
     return false;                    // Program has failed.
   }
 
   // Step 3: ---------------------------------------------------
   // Obtain the initial locator to WMI -------------------------
-
-  IWbemLocator *pLoc = NULL;
 
   hres = CoCreateInstance(CLSID_WbemLocator,
                           NULL,
@@ -126,7 +126,9 @@ bool machine_info_init()
               << std::hex
               << hres
               << std::endl;
-    machine_info_free();
+    // Queries through this proxy would fail, so fall back to the non-WMI sources
+    pSvc->Release();
+    pSvc = NULL;
     return false;
   }
   return true;
@@ -144,7 +146,11 @@ bool machine_info_free()
     pLoc->Release();
     pLoc = NULL;
   }
-  CoUninitialize();
+  if (com_initialized)
+  {
+    CoUninitialize();
+    com_initialized = false;
+  }
   return true;
 }
 
@@ -196,12 +202,13 @@ std::vector<std::string> read_wmi_values(std::wstring const& table,
   // Get the data from the query in step 6 -------------------
 
   IWbemClassObject *pclsObj = NULL;
-  int numElems;
+  ULONG numElems = 0;
 
+  // Next() leaves pclsObj unusable on errors, so only continue on success
   while((hres = pEnumerator->Next(WBEM_INFINITE,
                                   1,
                                   &pclsObj,
-                                  (ULONG*)&numElems)) != WBEM_S_FALSE)
+                                  &numElems)) == WBEM_S_NO_ERROR)
   {
       VARIANT vtProp;
       VariantInit(&vtProp);
@@ -222,6 +229,7 @@ std::vector<std::string> read_wmi_values(std::wstring const& table,
                      << " query "
                      << query.c_str()
                      << std::endl;
+          pclsObj->Release();
           break;
       }
 
@@ -233,12 +241,18 @@ std::vector<std::string> read_wmi_values(std::wstring const& table,
       }
       else if (vtProp.vt == VT_I4)
       {
-        result.push_back(static_cast< std::ostringstream & >(( std::ostringstream() << std::dec << vtProp.iVal ) ).str());
+        result.push_back(std::to_string(vtProp.lVal));
       }
 
       VariantClear(&vtProp);
 
       pclsObj->Release();
+      pclsObj = NULL;
+  }
+  if (FAILED(hres))
+  {
+    std::wcerr << "Reading " << table << "." << property
+               << " failed. Error code = 0x" << std::hex << hres << std::endl;
   }
   pEnumerator->Release();
   return result;
@@ -263,6 +277,35 @@ std::string wmi_value(std::wstring const& table,
   return exc_value;
 }
 
+/* Sources that work without WMI. They yield the same text as the matching WMI
+   property, so the values do not depend on whether WMI happens to work. */
+
+const wchar_t* const BIOS_KEY = L"HARDWARE\\DESCRIPTION\\System\\BIOS";
+const wchar_t* const CPU_KEY = L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0";
+
+std::string registry_value(wchar_t const* key, wchar_t const* name)
+{
+  wchar_t buffer[512];
+  DWORD size = sizeof(buffer);
+  if (RegGetValueW(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_SZ,
+                   NULL, buffer, &size) != ERROR_SUCCESS)
+  {
+    return exc_value;
+  }
+  std::string result;
+  icu::UnicodeString(buffer).toUTF8String(result);
+  return result.empty() ? exc_value : result;
+}
+
+std::string wmi_or_registry(std::wstring const& table,
+                            std::wstring const& property,
+                            wchar_t const* key,
+                            wchar_t const* name)
+{
+  std::string value = wmi_value(table, property);
+  return value == exc_value ? registry_value(key, name) : value;
+}
+
 std::string machine_info_uuid()
 {
   return wmi_value(L"Win32_ComputerSystemProduct",
@@ -271,14 +314,14 @@ std::string machine_info_uuid()
 
 std::string machine_info_model()
 {
-  return wmi_value(L"Win32_ComputerSystem",
-                   L"Model");
+  return wmi_or_registry(L"Win32_ComputerSystem", L"Model",
+                         BIOS_KEY, L"SystemProductName");
 }
 
 std::string machine_info_manufacturer()
 {
-  return wmi_value(L"Win32_ComputerSystem",
-                   L"Manufacturer");
+  return wmi_or_registry(L"Win32_ComputerSystem", L"Manufacturer",
+                         BIOS_KEY, L"SystemManufacturer");
 }
 
 std::string machine_info_display_width()
@@ -301,14 +344,14 @@ std::string machine_info_memory_serial0()
 
 std::string machine_info_motherboard_vendor()
 {
-  return wmi_value(L"Win32_BaseBoard",
-                   L"Manufacturer");
+  return wmi_or_registry(L"Win32_BaseBoard", L"Manufacturer",
+                         BIOS_KEY, L"BaseBoardManufacturer");
 }
 
 std::string machine_info_motherboard_name()
 {
-  return wmi_value(L"Win32_BaseBoard",
-                   L"Product");
+  return wmi_or_registry(L"Win32_BaseBoard", L"Product",
+                         BIOS_KEY, L"BaseBoardProduct");
 }
 
 std::string machine_info_disks_controllerid()
@@ -319,21 +362,30 @@ std::string machine_info_disks_controllerid()
 
 std::string machine_info_disks_vserial()
 {
-  return wmi_value(L"Win32_LogicalDisk",
-                   L"VolumeSerialNumber",
-                   L"DeviceID=\"C:\"");
+  std::string value = wmi_value(L"Win32_LogicalDisk",
+                                L"VolumeSerialNumber",
+                                L"DeviceID=\"C:\"");
+  DWORD serial = 0;
+  if (value == exc_value &&
+      GetVolumeInformationW(L"C:\\", NULL, 0, &serial, NULL, NULL, NULL, 0))
+  {
+    char buffer[9];
+    snprintf(buffer, sizeof(buffer), "%08lX", static_cast<unsigned long>(serial));
+    return buffer;
+  }
+  return value;
 }
 
 std::string machine_info_bios_manufacturer()
 {
-  return wmi_value(L"Win32_BIOS",
-                   L"Manufacturer");
+  return wmi_or_registry(L"Win32_BIOS", L"Manufacturer",
+                         BIOS_KEY, L"BIOSVendor");
 }
 
 std::string machine_info_bios_smbbversion()
 {
-  return wmi_value(L"Win32_BIOS",
-                   L"SMBIOSBIOSVersion");
+  return wmi_or_registry(L"Win32_BIOS", L"SMBIOSBIOSVersion",
+                         BIOS_KEY, L"BIOSVersion");
 }
 
 std::string machine_info_bios_serial()
@@ -350,8 +402,19 @@ std::string machine_info_bios_description()
 
 std::string machine_info_bios_date()
 {
-  return wmi_value(L"Win32_BIOS",
-                   L"ReleaseDate");
+  std::string value = wmi_value(L"Win32_BIOS",
+                                L"ReleaseDate");
+  if (value == exc_value)
+  {
+    // MM/DD/YYYY, convert to the CIM datetime format WMI uses
+    std::string date = registry_value(BIOS_KEY, L"BIOSReleaseDate");
+    if (date.size() == 10 && date[2] == '/' && date[5] == '/')
+    {
+      return date.substr(6, 4) + date.substr(0, 2) + date.substr(3, 2)
+             + "000000.000000+000";
+    }
+  }
+  return value;
 }
 
 std::string machine_info_bios_version()
@@ -362,8 +425,8 @@ std::string machine_info_bios_version()
 
 std::string machine_info_processor_name()
 {
-  return wmi_value(L"Win32_Processor",
-                   L"Name");
+  return wmi_or_registry(L"Win32_Processor", L"Name",
+                         CPU_KEY, L"ProcessorNameString");
 }
 
 std::string machine_info_processor_id()
