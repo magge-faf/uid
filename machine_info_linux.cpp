@@ -68,6 +68,16 @@ std::string match_regex(std::string const& input,
   return exc_value;
 }
 
+std::string read_dmi(std::string const& name)
+{
+  std::string result = read_file("/sys/class/dmi/id/" + name);
+  if (result == exc_value)
+  {
+    return read_file("/sys/devices/virtual/dmi/id/" + name);
+  }
+  return result;
+}
+
 bool machine_info_init()
 {
   return true;
@@ -80,17 +90,23 @@ bool machine_info_free()
 
 std::string machine_info_uuid()
 {
-  return read_file("/var/lib/dbus/machine-id");
+  std::string result = read_file("/var/lib/dbus/machine-id");
+  if (result == exc_value || result.empty())
+  {
+    // systemd's copy, the dbus one does not exist on every distribution
+    return read_file("/etc/machine-id");
+  }
+  return result;
 }
 
 std::string machine_info_model()
 {
-  return read_file("/sys/class/dmi/id/product_name");
+  return read_dmi("product_name");
 }
 
 std::string machine_info_manufacturer()
 {
-  return read_file("/sys/class/dmi/id/sys_vendor");
+  return read_dmi("sys_vendor");
 }
 
 std::string machine_info_display_width()
@@ -112,28 +128,24 @@ std::string machine_info_memory_serial0()
 
 std::string machine_info_motherboard_vendor()
 {
-  std::string result = read_file("/sys/class/dmi/id/board_vendor");
-  if (result == exc_value)
-  {
-    return read_file("/sys/class/virtual/dmi/id/board_vendor");
-  }
-  return result;
+  return read_dmi("board_vendor");
 }
 
 std::string machine_info_motherboard_name()
 {
-  std::string result = read_file("/sys/class/dmi/id/board_name");
-  if (result == exc_value)
-  {
-    return read_file("/sys/class/virtual/dmi/id/board_name");
-  }
-  return result;
+  return read_dmi("board_name");
 }
 
 std::string machine_info_disks_controllerid()
 {
   std::string lspci = exec("lspci -n");
-  return match_regex(lspci, "..:..\\..\\s0106:\\s(....:....)\\s");
+  // prefer SATA (0106) so existing values stay the same, then try NVMe (0108)
+  std::string result = match_regex(lspci, "..:..\\..\\s0106:\\s(....:....)(\\s|$)");
+  if (result == exc_value)
+  {
+    return match_regex(lspci, "..:..\\..\\s0108:\\s(....:....)(\\s|$)");
+  }
+  return result;
 }
 
 
@@ -155,6 +167,15 @@ bool is_root_device(Json::Value const& d)
   return false;
 }
 
+/* Looks the root device up directly. Needed when lsblk lists another mountpoint
+   for it, e.g. /home if both are btrfs subvolumes. */
+std::string root_device_serial()
+{
+  // -s walks from the partition up to the disk, only the disk has a serial
+  std::string serials = exec("lsblk -s -n -r -o SERIAL \"$(findmnt -n -v -o SOURCE /)\" 2>/dev/null");
+  return match_regex(serials, "(\\S+)");
+}
+
 std::string machine_info_disks_vserial()
 {
   std::string lsblk_json_string = exec("lsblk --json -o SERIAL,NAME,MOUNTPOINT");
@@ -163,26 +184,21 @@ std::string machine_info_disks_vserial()
   if (!jsonReader.parse(lsblk_json_string,
                         lsblk_json))
   {
-    return exc_value;
+    return root_device_serial();
   }
   for(auto d: lsblk_json["blockdevices"])
   {
-    if (is_root_device(d))
+    if (is_root_device(d) && !d["serial"].asString().empty())
     {
       return d["serial"].asString();
     }
   }
-  return exc_value;
+  return root_device_serial();
 }
 
 std::string machine_info_bios_manufacturer()
 {
-  std::string result = read_file("/sys/class/dmi/id/bios_vendor");
-  if (result == exc_value)
-  {
-    return read_file("/sys/class/virtual/dmi/id/bios_vendor");
-  }
-  return result;
+  return read_dmi("bios_vendor");
 }
 
 std::string machine_info_bios_smbbversion()
@@ -202,22 +218,12 @@ std::string machine_info_bios_description()
 
 std::string machine_info_bios_date()
 {
-  std::string result = read_file("/sys/class/dmi/id/bios_date");
-  if (result == exc_value)
-  {
-    return read_file("/sys/class/virtual/dmi/id/bios_date");
-  }
-  return result;
+  return read_dmi("bios_date");
 }
 
 std::string machine_info_bios_version()
 {
-  std::string result = read_file("/sys/class/dmi/id/bios_version");
-  if (result == exc_value)
-  {
-    return read_file("/sys/class/virtual/dmi/id/bios_version");
-  }
-  return result;
+  return read_dmi("bios_version");
 }
 
 std::string machine_info_processor_name()
